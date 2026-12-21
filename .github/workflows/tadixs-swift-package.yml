@@ -25,7 +25,9 @@ concurrency:
 jobs:
   build:
     name: Build and publish
-    runs-on: macos-15
+    # The macOS VM on FO (VMPal), registered as this repository's runner:
+    # GitHub's hosted macOS runners were too often out of capacity.
+    runs-on: [self-hosted, macOS, ARM64, tadixs-vm]
     timeout-minutes: 150
     steps:
       - name: Check out
