@@ -42,9 +42,14 @@ jobs:
           rustup target add aarch64-apple-darwin
 
       - name: Build the framework
+        # For TADIXS's oldest macOS (its project.yml's deployment target):
+        # left out, C code in the build (jitterentropy, for one) is built
+        # for the runner's SDK, and linking it warns, or worse.
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "26.5"
         run: |
           unset SDKROOT
-          cargo xtask swift build-framework --release --target aarch64-apple-darwin
+          cargo xtask swift build-framework --release --target aarch64-apple-darwin --macos-deployment-target "$MACOSX_DEPLOYMENT_TARGET"
 
       - name: Pack it
         id: pack
