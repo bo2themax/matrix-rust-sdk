@@ -72,6 +72,7 @@ mod redaction;
 mod rtc;
 mod shields;
 mod tasks;
+mod threads;
 mod virt;
 
 /// A timeline instance used only for testing purposes in unit tests.
@@ -297,6 +298,10 @@ struct TestRoomDataProvider {
 
     /// Events redacted with that room data providier.
     pub redacted: Arc<RwLock<Vec<OwnedEventId>>>,
+
+    /// Events only the server has: what `load_event` gives, and
+    /// `load_event_locally` never.
+    server_events: HashMap<OwnedEventId, TimelineEvent>,
 }
 
 impl TestRoomDataProvider {
@@ -307,6 +312,11 @@ impl TestRoomDataProvider {
 
     fn with_fully_read_marker(mut self, event_id: OwnedEventId) -> Self {
         self.fully_read_marker = Some(event_id);
+        self
+    }
+
+    fn with_server_event(mut self, event: TimelineEvent) -> Self {
+        self.server_events.insert(event.event_id().unwrap().to_owned(), event);
         self
     }
 }
@@ -432,8 +442,15 @@ impl RoomDataProvider for TestRoomDataProvider {
         SharedObservable::new(info).subscribe()
     }
 
-    async fn load_event<'a>(&'a self, _event_id: &'a EventId) -> matrix_sdk::Result<TimelineEvent> {
-        unimplemented!();
+    async fn load_event<'a>(&'a self, event_id: &'a EventId) -> matrix_sdk::Result<TimelineEvent> {
+        Ok(self.server_events.get(event_id).cloned().expect("no such event on the server"))
+    }
+
+    async fn load_event_locally<'a>(
+        &'a self,
+        _event_id: &'a EventId,
+    ) -> matrix_sdk::Result<Option<TimelineEvent>> {
+        Ok(None)
     }
 
     async fn load_or_fetch_event_with_relations<'a>(

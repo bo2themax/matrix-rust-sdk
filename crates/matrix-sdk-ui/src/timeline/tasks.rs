@@ -423,3 +423,33 @@ pub(in crate::timeline) async fn rtc_membership_update_task(
         }
     }
 }
+
+/// Long-lived task fetching the latest replies of threads that no cache had
+/// when their thread summary was made, a few at a time, and filling each in
+/// once it's here (TADIXS fork).
+///
+/// The timeline used to fetch them before showing the thread roots, one after
+/// another: on 2026-12-21, 57 of them kept a room from showing for 3 s, and
+/// one slow answer (9 s) for longer.
+pub(in crate::timeline) async fn thread_replies_task(
+    requests: tokio::sync::mpsc::UnboundedReceiver<(OwnedEventId, OwnedEventId)>,
+    timeline_controller: TimelineController,
+) {
+    use futures_util::StreamExt as _;
+
+    tokio_stream::wrappers::UnboundedReceiverStream::new(requests)
+        .for_each_concurrent(4, |(thread_root, reply_id)| {
+            let timeline_controller = timeline_controller.clone();
+            async move {
+                match timeline_controller.room_data_provider.load_event(&reply_id).await {
+                    Ok(reply) => {
+                        timeline_controller
+                            .fill_thread_latest_reply(thread_root, reply_id, reply)
+                            .await;
+                    }
+                    Err(err) => warn!("Failed to load thread latest event {reply_id}: {err}"),
+                }
+            }
+        })
+        .await;
+}

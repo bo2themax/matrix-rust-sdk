@@ -1157,6 +1157,8 @@ struct TimelineDropHandle {
     _global_profile_updates_handle: BackgroundTaskHandle,
     _local_echo_listener_handle: BackgroundTaskHandle,
     _rtc_membership_listener_handle: BackgroundTaskHandle,
+    /// The task fetching threads' latest replies (TADIXS fork).
+    _thread_replies_handle: BackgroundTaskHandle,
     _event_cache_drop_handle: Arc<EventCacheDropHandles>,
     _focus_drop_handle: Option<BackgroundTaskHandle>,
     _crypto_drop_handles: CryptoDropHandles,

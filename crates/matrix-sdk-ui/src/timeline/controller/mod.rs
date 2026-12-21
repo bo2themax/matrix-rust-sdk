@@ -57,7 +57,7 @@ use tracing::{
 };
 
 pub(super) use self::{
-    metadata::{RelativePosition, TimelineMetadata},
+    metadata::{RelativePosition, ThreadReplyRequests, TimelineMetadata},
     observable_items::{
         AllRemoteEvents, ObservableItems, ObservableItemsEntry, ObservableItemsTransaction,
     },
@@ -796,6 +796,24 @@ impl<P: RoomDataProvider> TimelineController<P> {
     ) {
         let mut state = self.state.write().await;
         state.handle_thread_summary(thread_root, thread_summary, &self.room_data_provider).await
+    }
+
+    /// Makes a thread's latest reply that no cache has be asked for through
+    /// `requests`, instead of fetched before the thread root is shown (TADIXS
+    /// fork). Set before the timeline has any items.
+    pub(super) async fn ask_for_thread_replies_through(&self, requests: ThreadReplyRequests) {
+        self.state.write().await.meta.thread_reply_requests = Some(requests);
+    }
+
+    /// Fills in a thread's latest reply asked for that way, once fetched.
+    pub(super) async fn fill_thread_latest_reply(
+        &self,
+        thread_root: OwnedEventId,
+        reply_id: OwnedEventId,
+        reply: TimelineEvent,
+    ) {
+        let mut state = self.state.write().await;
+        state.fill_thread_latest_reply(thread_root, reply_id, reply, &self.room_data_provider).await
     }
 
     pub(super) async fn clear(&self) {

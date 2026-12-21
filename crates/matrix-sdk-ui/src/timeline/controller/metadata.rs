@@ -160,7 +160,21 @@ pub(in crate::timeline) struct TimelineMetadata {
     /// change. It is cached to be attached dynamically to the latest
     /// RtcNotification event inserted in the timeline.
     pub(crate) active_call: Option<ActiveCallInfo>,
+
+    /// Where to ask for the latest replies of threads that no cache had when
+    /// their thread summary was made: fetched in the background, and filled
+    /// in then (TADIXS fork). `None` without that task (tests): fetched
+    /// there and then, as before.
+    pub(super) thread_reply_requests: Option<ThreadReplyRequests>,
+
+    /// Thread roots whose latest reply was asked for that way, and that reply:
+    /// filled in only if it's still the one the thread is waiting for.
+    pub(super) missing_thread_replies: HashMap<OwnedEventId, OwnedEventId>,
 }
+
+/// A thread root and its latest reply, to fetch from the server.
+pub(in crate::timeline) type ThreadReplyRequests =
+    tokio::sync::mpsc::UnboundedSender<(OwnedEventId, OwnedEventId)>;
 
 impl TimelineMetadata {
     pub(in crate::timeline) fn new(
@@ -191,6 +205,8 @@ impl TimelineMetadata {
             is_room_encrypted,
             active_rtc_notification_event_id: None,
             active_call: None,
+            thread_reply_requests: None,
+            missing_thread_replies: Default::default(),
         }
     }
 
@@ -208,6 +224,7 @@ impl TimelineMetadata {
         // back.
         self.has_up_to_date_read_marker_item = false;
         self.read_receipts.clear();
+        self.missing_thread_replies.clear();
     }
 
     /// Get the relative positions of two events in the timeline.

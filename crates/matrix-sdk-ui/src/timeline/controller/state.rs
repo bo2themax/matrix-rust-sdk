@@ -127,6 +127,20 @@ impl<P: RoomDataProvider> TimelineState<P> {
         transaction.commit();
     }
 
+    /// Fills in a thread's latest reply fetched in the background (TADIXS
+    /// fork).
+    pub(super) async fn fill_thread_latest_reply(
+        &mut self,
+        thread_root: OwnedEventId,
+        reply_id: OwnedEventId,
+        reply: TimelineEvent,
+        room_data: &P,
+    ) {
+        let mut transaction = self.transaction();
+        transaction.fill_thread_latest_reply(thread_root, reply_id, reply, room_data).await;
+        transaction.commit();
+    }
+
     /// Marks the given event as fully read, using the read marker received from
     /// sync.
     pub(super) fn handle_fully_read_marker(&mut self, fully_read_event_id: OwnedEventId) {

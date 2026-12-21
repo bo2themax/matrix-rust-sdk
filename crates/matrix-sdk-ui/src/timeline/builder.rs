@@ -31,6 +31,7 @@ use crate::{
         controller::{ActiveCallInfo, InitFocusResult, spawn_crypto_tasks},
         tasks::{
             room_event_cache_updates_task, room_send_queue_update_task, rtc_membership_update_task,
+            thread_replies_task,
         },
         traits::RoomDataProvider,
     },
@@ -197,6 +198,19 @@ impl TimelineBuilder {
             controller.handle_active_call_update(initial_active_call_info.clone()).await;
         }
 
+        // Threads' latest replies no cache has are fetched after the timeline
+        // is shown, not before (TADIXS fork).
+        let (thread_reply_requests, thread_reply_queue) = tokio::sync::mpsc::unbounded_channel();
+        controller.ask_for_thread_replies_through(thread_reply_requests).await;
+        let thread_replies_handle = room
+            .client()
+            .task_monitor()
+            .spawn_infinite_task(
+                "timeline::thread_replies",
+                thread_replies_task(thread_reply_queue, controller.clone()),
+            )
+            .abort_on_drop();
+
         let InitFocusResult { focus_task, has_events } =
             controller.init_focus(initial_events).await?;
 
@@ -296,6 +310,7 @@ impl TimelineBuilder {
                 _global_profile_updates_handle: global_profile_updates_handle,
                 _local_echo_listener_handle: local_echo_listener_handle,
                 _rtc_membership_listener_handle: rtc_membership_listener_handle,
+                _thread_replies_handle: thread_replies_handle,
                 _focus_drop_handle: focus_task,
                 _event_cache_drop_handle: event_cache_drop,
             }),

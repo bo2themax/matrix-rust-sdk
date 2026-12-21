@@ -442,8 +442,10 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
         // First off, let's compute the timeline-flavoured thread summary.
         let thread_summary = {
             let latest_reply = if let Some(latest_reply) = thread_summary.latest_reply {
-                self.fetch_latest_thread_reply(&latest_reply, room_data_provider).await
+                self.fetch_latest_thread_reply(&thread_root, &latest_reply, room_data_provider)
+                    .await
             } else {
+                self.meta.missing_thread_replies.remove(&thread_root);
                 None
             };
 
@@ -453,6 +455,52 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
             }
         };
 
+        self.replace_thread_summary(&thread_root, |_| Some(thread_summary));
+    }
+
+    /// Fills in a thread's latest reply, fetched in the background because no
+    /// cache had it when the thread summary was made (TADIXS fork): only if
+    /// the thread is still waiting for that reply.
+    pub(super) async fn fill_thread_latest_reply(
+        &mut self,
+        thread_root: OwnedEventId,
+        reply_id: OwnedEventId,
+        reply: TimelineEvent,
+        room_data_provider: &P,
+    ) {
+        if self.meta.missing_thread_replies.get(&thread_root) != Some(&reply_id) {
+            return;
+        }
+        self.meta.missing_thread_replies.remove(&thread_root);
+
+        let Some(embedded) =
+            EmbeddedEvent::try_from_timeline_event(reply, room_data_provider, &self.meta)
+                .await
+                .inspect_err(|err| {
+                    warn!(
+                        "Failed to extract thread latest event into a timeline item content: {err}"
+                    );
+                })
+                .ok()
+                .flatten()
+        else {
+            return;
+        };
+
+        self.replace_thread_summary(&thread_root, |summary| {
+            let mut summary = summary?.clone();
+            summary.latest_event = TimelineDetails::Ready(Box::new(embedded));
+            Some(summary)
+        });
+    }
+
+    /// Replaces the thread summary of the item of `thread_root`, if it's in
+    /// memory, with what `update` makes of the current one; `None` leaves it.
+    fn replace_thread_summary(
+        &mut self,
+        thread_root: &EventId,
+        update: impl FnOnce(Option<&ThreadSummary>) -> Option<ThreadSummary>,
+    ) {
         // Next, find the timeline item representing the thread root.
         let Some((timeline_item_index, event_timeline_item, timeline_item_internal_id)) = self
             .items
@@ -465,7 +513,7 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
             .find_map(|(timeline_item_index, timeline_item)| {
                 let event_timeline_item = timeline_item.as_event()?;
 
-                (event_timeline_item.event_id() == Some(&thread_root)).then_some((
+                (event_timeline_item.event_id() == Some(thread_root)).then_some((
                     timeline_item_index,
                     event_timeline_item,
                     &timeline_item.internal_id,
@@ -485,6 +533,9 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
         };
 
         // Next, update the timeline item representing the thread root.
+        let Some(thread_summary) = update(timeline_item_content.thread_summary.as_ref()) else {
+            return;
+        };
         let mut timeline_item_content = timeline_item_content.clone();
         timeline_item_content.thread_summary = Some(thread_summary);
 
@@ -751,17 +802,46 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
     // Attempt to load a thread's latest reply as an embedded timeline item,
     // either using the event cache or the storage.
     #[instrument(skip(self, room_data_provider))]
+    ///
+    /// TADIXS fork: without asking the server, which made each timeline wait
+    /// for one request after another, one per thread, before showing anything.
+    /// A reply no cache has is left unavailable for now and asked for in the
+    /// background (see `TimelineMetadata::thread_reply_requests`).
     async fn fetch_latest_thread_reply(
         &mut self,
+        thread_root: &EventId,
         event_id: &EventId,
         room_data_provider: &P,
     ) -> Option<Box<EmbeddedEvent>> {
-        let event = RoomDataProvider::load_event(room_data_provider, event_id)
+        let local = RoomDataProvider::load_event_locally(room_data_provider, event_id)
             .await
             .inspect_err(|err| {
                 warn!("Failed to load thread latest event: {err}");
             })
             .ok()?;
+
+        let event = match (local, &self.meta.thread_reply_requests) {
+            (Some(event), _) => {
+                self.meta.missing_thread_replies.remove(thread_root);
+                event
+            }
+            (None, Some(requests)) => {
+                let previous = self
+                    .meta
+                    .missing_thread_replies
+                    .insert(thread_root.to_owned(), event_id.to_owned());
+                if previous.as_deref() != Some(event_id) {
+                    let _ = requests.send((thread_root.to_owned(), event_id.to_owned()));
+                }
+                return None;
+            }
+            (None, None) => RoomDataProvider::load_event(room_data_provider, event_id)
+                .await
+                .inspect_err(|err| {
+                    warn!("Failed to load thread latest event: {err}");
+                })
+                .ok()?,
+        };
 
         EmbeddedEvent::try_from_timeline_event(event, room_data_provider, &self.meta)
             .await
@@ -829,8 +909,11 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
 
         // Map the `SdkThreadSummary` to a `ThreadSummary`.
         let thread_summary = if let Some(thread_summary) = sdk_thread_summary {
-            let latest_reply_item = if let Some(ref latest_reply_id) = thread_summary.latest_reply {
-                self.fetch_latest_thread_reply(latest_reply_id, room_data_provider).await
+            let latest_reply_item = if let (Some(latest_reply_id), Some(thread_root)) =
+                (&thread_summary.latest_reply, event.event_id())
+            {
+                self.fetch_latest_thread_reply(thread_root, latest_reply_id, room_data_provider)
+                    .await
             } else {
                 None
             };

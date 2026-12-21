@@ -12,18 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::future::Future;
+use std::{
+    collections::{HashMap, VecDeque},
+    future::Future,
+    sync::{LazyLock, Mutex},
+};
 
 use eyeball::Subscriber;
 use indexmap::IndexMap;
 use matrix_sdk::{
     Result, Room, SendOutsideWasm,
-    deserialized_responses::TimelineEvent,
+    deserialized_responses::{TimelineEvent, TimelineEventKind},
     paginators::{PaginableRoom, thread::PaginableThread},
 };
 use matrix_sdk_base::{RoomInfo, crypto::types::events::CryptoContextInfo};
 use ruma::{
-    EventId, OwnedEventId, OwnedTransactionId, OwnedUserId, RoomId, UserId,
+    EventId, OwnedEventId, OwnedRoomId, OwnedTransactionId, OwnedUserId, RoomId, UserId,
     events::{
         AnyMessageLikeEventContent,
         fully_read::FullyReadEventContent,
@@ -153,6 +157,14 @@ pub(super) trait RoomDataProvider:
         event_id: &'a EventId,
     ) -> impl Future<Output = Result<TimelineEvent>> + SendOutsideWasm + 'a;
 
+    /// Loads an event without asking the server: from the event cache, or
+    /// from the events [`Self::load_event`] fetched lately. `None` when
+    /// neither has it.
+    fn load_event_locally<'a>(
+        &'a self,
+        event_id: &'a EventId,
+    ) -> impl Future<Output = Result<Option<TimelineEvent>>> + SendOutsideWasm + 'a;
+
     /// Load an event and its relations from cache or network.
     fn load_or_fetch_event_with_relations<'a>(
         &'a self,
@@ -267,7 +279,29 @@ impl RoomDataProvider for Room {
     }
 
     async fn load_event<'a>(&'a self, event_id: &'a EventId) -> Result<TimelineEvent> {
-        self.load_or_fetch_event(event_id, None).await
+        if let Some(event) = FetchedEvents::get(self.room_id(), event_id) {
+            return Ok(event);
+        }
+        let event = self.load_or_fetch_event(event_id, None).await?;
+        FetchedEvents::insert(self.room_id(), event_id, &event);
+        Ok(event)
+    }
+
+    async fn load_event_locally<'a>(
+        &'a self,
+        event_id: &'a EventId,
+    ) -> Result<Option<TimelineEvent>> {
+        if let Some(event) = FetchedEvents::get(self.room_id(), event_id) {
+            return Ok(Some(event));
+        }
+        let client = self.client();
+        let Some(event_cache) = client.event_cache() else { return Ok(None) };
+        match event_cache.room(self.room_id()).await {
+            Ok((room_event_cache, _drop_handles)) => {
+                Ok(room_event_cache.find_event(event_id).await?)
+            }
+            Err(_) => Ok(None),
+        }
     }
 
     async fn load_or_fetch_event_with_relations<'a>(
@@ -276,5 +310,57 @@ impl RoomDataProvider for Room {
         filter: Option<Vec<RelationType>>,
     ) -> Result<(TimelineEvent, Vec<TimelineEvent>)> {
         self.load_or_fetch_event_with_relations(event_id, filter, None).await
+    }
+}
+
+/// Events the timelines fetched from the server, kept for the next timeline of
+/// the room (TADIXS fork).
+///
+/// `Room::load_or_fetch_event` deliberately keeps nothing it fetched, so each
+/// timeline made again asked the server again for every thread's latest reply:
+/// switching between a room's pinned messages fetched the same events two to
+/// four times. Kept a while and only so many; never an event that couldn't be
+/// decrypted, which a key arriving later would change.
+struct FetchedEvents {
+    events: HashMap<(OwnedRoomId, OwnedEventId), (TimelineEvent, ruma::time::Instant)>,
+    order: VecDeque<(OwnedRoomId, OwnedEventId)>,
+}
+
+impl FetchedEvents {
+    const CAPACITY: usize = 2000;
+    const LIFETIME: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+    fn shared() -> &'static Mutex<FetchedEvents> {
+        static SHARED: LazyLock<Mutex<FetchedEvents>> = LazyLock::new(|| {
+            Mutex::new(FetchedEvents { events: HashMap::new(), order: VecDeque::new() })
+        });
+        &SHARED
+    }
+
+    fn get(room_id: &RoomId, event_id: &EventId) -> Option<TimelineEvent> {
+        let mut this = Self::shared().lock().ok()?;
+        let key = (room_id.to_owned(), event_id.to_owned());
+        let (event, fetched) = this.events.get(&key)?;
+        if fetched.elapsed() < Self::LIFETIME {
+            return Some(event.clone());
+        }
+        this.events.remove(&key);
+        None
+    }
+
+    fn insert(room_id: &RoomId, event_id: &EventId, event: &TimelineEvent) {
+        if matches!(event.kind, TimelineEventKind::UnableToDecrypt { .. }) {
+            return;
+        }
+        let Ok(mut this) = Self::shared().lock() else { return };
+        let key = (room_id.to_owned(), event_id.to_owned());
+        if this.events.insert(key.clone(), (event.clone(), ruma::time::Instant::now())).is_none() {
+            this.order.push_back(key);
+        }
+        while this.order.len() > Self::CAPACITY {
+            if let Some(oldest) = this.order.pop_front() {
+                this.events.remove(&oldest);
+            }
+        }
     }
 }
